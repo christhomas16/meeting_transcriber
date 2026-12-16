@@ -1,279 +1,212 @@
-# Real-Time Meeting Transcriber with Advanced Speaker Identification
+# Meeting Transcriber
 
-A sophisticated real-time meeting transcriber that provides both a live preview of the conversation and a final, highly accurate transcript with speaker identification powered by voice embeddings.
-
-## ⚡ Two engines
-
-| Engine | ASR | Diarization | Alignment | When to use |
-|--------|-----|-------------|-----------|-------------|
-| **Modern** (`--modern`, 2026) | NVIDIA **Parakeet-TDT-0.6b-v3** via `parakeet-mlx` (native Apple-GPU) | **pyannote/speaker-diarization-community-1** | Sentence-level (WhisperX-style) | **Recommended on Apple Silicon.** Faster and more accurate. |
-| **Legacy** (default) | `openai/whisper-medium.en` (transformers) | `pyannote/speaker-diarization-3.1` + voiceprints | Chunk-level overlap | Fallback / non-MLX hosts. |
-
-The two engines use **separate virtual environments** (`venv-modern` vs `venv`) so their dependencies never conflict. `run.sh --modern` creates and uses `venv-modern` automatically. See [Modern engine setup](#-modern-engine-2026-setup).
-
-## ✨ Features
-
-- **🎙️ Live Transcription Preview** (Optional): Get a real-time feed of the conversation as it happens.
-- **🎯 Advanced Speaker Identification**: Uses voice embeddings to accurately distinguish between multiple speakers.
-- **📝 High-Quality Local Summarization**: Leverages a local LLM via **Ollama** (e.g., `llama3.2`, `gemma2:2b`) for a superior meeting summary.
-- **🗣️ High-Quality Final Transcript**: Generates an accurate, speaker-separated transcript after the meeting concludes.
-- **📝 Automatic Meeting Summary**: A summary of the key points and speakers is automatically generated at the end.
-- **📋 Session Summary of Summaries**: Creates a comprehensive overview of all meetings from a session using AI.
-- **💾 Automatic File Organization**: The complete summary and transcript are saved to separate files in a `transcriptions/` folder.
-- **⚙️ Simple & Robust**: Records for up to 5 minutes or until `Ctrl+C` is pressed, then processes the entire conversation at once.
-- **🛡️ Graceful Shutdown**: Always processes current recording before shutting down, ensuring no audio is lost.
-
-## 🚀 How It Works
-
-The system runs two parallel processes:
-
-1. **Live Preview Thread** (Optional):
-   * Audio is captured in small, overlapping 5-second chunks.
-   * A simple energy-based Voice Activity Detection (VAD) ignores silent chunks.
-   * Non-silent chunks are fed to a Whisper ASR model for a fast, real-time preview.
-   * This output is for **display only** and is de-duplicated for clean viewing.
-   * **Disabled by default** for better performance.
-
-2. **Final Processing**:
-   * The entire conversation is recorded into a single, high-quality audio buffer.
-   * When the recording stops (via `Ctrl+C` or the 5-minute timer), this full buffer is processed.
-   * **Diarization**: `pyannote/speaker-diarization-3.1` identifies *who* spoke and *when*.
-   * **Voiceprinting**: A speaker embedding model (`pyannote/embedding`) creates a unique voiceprint for each speaker segment.
-   * **Intelligent Matching**: A tiered confidence system compares these voiceprints to robustly identify speakers, even distinguishing between multiple people with similar voices.
-   * **ASR Transcription**: The Whisper model transcribes the full audio with long-form audio support for high accuracy.
-   * **Final Alignment**: The diarization, voiceprints, and transcription are combined to produce the final, accurate transcript.
-   * **Summarization**: The final transcript is sent to a locally running Large Language Model (LLM) via **Ollama** to generate a high-quality, context-aware summary.
-   * **Session Summary**: When the application shuts down, it creates a comprehensive AI-generated summary of all meetings from the session.
-
-## 🛠️ Installation
-
-### Prerequisites
-- Python 3.8-3.11
-- A working microphone
-- An internet connection for model downloads on first run.
-- **Ollama**: For local LLM summarization. See step 5.
-
-### 1. Clone the Repository
-```bash
-git clone https://github.com/christhomas16/meeting_transcriber.git
-cd meeting_transcriber
-```
-
-### 2. Quick Start with run.sh (Recommended)
-The easiest way to get started is using the provided `run.sh` script:
+Record a meeting on your Mac and get a transcript that shows who said what. Speech
+recognition and speaker detection run on the Mac's GPU. Your audio never leaves
+the machine.
 
 ```bash
-# ⭐ Passive meeting capture (recommended):
-#    records the whole meeting, press Ctrl+C when done, then you get one
-#    transcript + one summary. Uses the modern engine + venv-modern.
-./run.sh --meeting
-
-# Show help and all options
-./run.sh --help
-
-# Standard mode (5-minute chunks), legacy engine
-./run.sh
-
-# Enable live transcription (legacy engine only)
-./run.sh --live --debug
-
-# Use a different summary model
-./run.sh --meeting --ollama-model qwen3:4b
+./run.sh          # start recording; press Ctrl+C when the meeting ends
 ```
 
-> **Meeting mode** is the intended day-to-day workflow: start it before the call,
-> let it listen passively, and press **Ctrl+C** when the meeting ends. It records
-> one continuous session (no 5-minute chunking, no audio gaps) and then produces a
-> single transcript and summary. The first run creates `venv-modern` and downloads
-> models. For per-speaker labels, accept the
-> [community-1 terms](https://huggingface.co/pyannote/speaker-diarization-community-1)
-> on Hugging Face — otherwise the transcript is single-speaker.
+You get a folder with the recording and a Markdown transcript you can read or paste
+into any AI assistant:
 
-### 3. Manual Setup (Alternative)
-If you prefer manual setup:
+```
+transcriptions/2026-12-15_1430/
+├── audio.flac        the recording, written to disk while you record
+├── transcript.md     speaker-labeled transcript
+├── transcript.json   every word with its timing and speaker, for other tools
+└── summary.md        only with --summary
+```
+
+```markdown
+**Speaker 1** (00:12)
+Let's start with the launch checklist. Is the new signup page ready?
+
+**Speaker 2** (00:18)
+Almost. Design signed off yesterday, and we're testing it on phones now.
+```
+
+## Models (December 2026)
+
+| Stage | Model | Notes |
+|---|---|---|
+| Speech recognition | [Cohere Transcribe 2](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) (2B) | Most accurate open model on the [Open ASR Leaderboard](https://huggingface.co/spaces/hf-audio/open_asr_leaderboard). Word-level timestamps, rarely invents text during silence. Apache 2.0. |
+| Speaker detection | [NVIDIA Nemotron 3 Diarization](https://huggingface.co/nvidia/Nemotron-3-Diarization) | Up to 8 speakers. Runs at hundreds of times real time. |
+| Fast mode (`--fast`) | [Cohere Transcribe 2 Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) (0.45B) | Several times faster. Slightly less accurate than the full model, but still more accurate than Parakeet v3, which this app used before. |
+| Summary (optional) | Any model in your [Ollama](https://ollama.com) | Picks the best one you have installed. |
+
+All of them run through [mlx-audio](https://github.com/Blaizzy/mlx-audio) on Apple's
+MLX framework. No PyTorch and no Hugging Face account are needed. The models
+(about 4.5 GB) download automatically the first time, in the background while
+your first meeting records.
+
+## How the models were chosen
+
+These are measurements on an M1 Pro with 16 GB of memory, from December 2026.
+
+**Speech recognition.** The table shows word error rate (lower is better) on 150 random
+utterances from each of two public test sets: AMI (meeting recordings) and Earnings-22
+(earnings calls). Text was normalized the standard Whisper way. Speed is on short
+utterances.
+
+| Model | AMI meetings | Earnings calls | Speed (× real time) |
+|---|---|---|---|
+| **Cohere Transcribe 2** (default) | **4.95%** | 7.27% | 13× |
+| Cohere Transcribe 2 Nano (`--fast`) | 5.47% | **7.19%** | 43–60× |
+| Parakeet TDT 0.6B v3 (previous version) | 5.15% | 8.93% | 9–16× |
+
+**Who said what.** The table shows the share of words credited to the wrong speaker
+(lower is better) across three AMI meetings. The previous version chose one speaker
+per sentence. This version chooses a speaker for each word, which handles quick
+interjections and sentences cut off mid-way.
+
+| Speaker model | One speaker per sentence (old) | One speaker per word (new) |
+|---|---|---|
+| pyannote community-1 (previous version) | 7.50% | 5.47% |
+| **NVIDIA Nemotron 3** (this version) | 10.10% | 6.27% |
+
+In a five-meeting test, Nemotron 3 misattributed 5.06% of words and pyannote 4.68%. Nemotron 3
+won on two of the five meetings. It processed the 170 minutes of audio in 31 seconds,
+where pyannote took 9½ minutes, and it needs no PyTorch or Hugging Face token.
+
+**A real call.** A 14-minute call with 5 speakers takes 1–2½ minutes to process with the
+default model, and 30–40 seconds with `--fast`. The default model slows down when other
+apps are using most of the Mac's memory.
+
+## Requirements
+
+- A Mac with Apple Silicon (M1 or newer) and 16 GB of memory
+- Python 3.12 or newer: `brew install python@3.13`
+- Optional: `ffmpeg` (`brew install ffmpeg`) to transcribe m4a/mp4/webm files
+- Optional: [Ollama](https://ollama.com) for `--summary`, for example
+  `ollama pull qwen3.5:4b-q4_K_M` (about 3 GB)
+
+`run.sh` creates the Python environment in `.venv` on first run. It reinstalls
+dependencies automatically whenever `requirements.txt` changes.
+
+## Usage
+
+| Task | Command |
+|---|---|
+| Record a meeting | `./run.sh` |
+| Record and write an AI summary | `./run.sh --summary` |
+| Record, then copy the transcript to the clipboard | `./run.sh --copy` |
+| Transcribe an existing recording (wav, flac, mp3, m4a, mp4…) | `./run.sh --file path/to/call.m4a` |
+| Faster processing, slightly less accurate | `./run.sh --fast` |
+| One person talking (skip speaker detection) | `./run.sh --no-diarize` |
+| Keep "uh", "um" and repeated words | `./run.sh --verbatim` |
+| Another language (or detect it) | `./run.sh --language de` / `--language auto` |
+| Summarize a transcript you already have | `./run.sh --summarize transcriptions/2026-12-15_1430` |
+| Choose the input device | `./run.sh --list-devices`, then `./run.sh --device "BlackHole"` |
+| Download the models ahead of time | `./run.sh --download-models` |
+| All options | `./run.sh --help` |
+
+While recording, a status line shows the elapsed time and input level. It warns you
+if the input stays silent for a minute (usually the wrong device), or if no call audio
+arrives for two minutes. Recording stops automatically after 3 hours (`--max-minutes`
+changes this). Closing the window also stops the recording, and the transcript is still
+written.
+
+If processing is interrupted or fails, the recording is already saved. Finish it with:
 
 ```bash
-# Create a virtual environment
-python3.11 -m venv venv
-
-# Activate it
-source venv/bin/activate
-# On Windows, use: venv\Scripts\activate
-
-# Install dependencies
-pip install -r requirements.txt
+./run.sh --file transcriptions/2026-12-15_1430/audio.flac
 ```
 
-### 4. Configure Hugging Face Access
-**⚠️ This is a critical step.** The diarization and embedding models require authentication with Hugging Face.
+### Capturing both sides of a call
 
-1. **Create a Hugging Face Account**: If you don't have one, sign up at [huggingface.co](https://huggingface.co).
-2. **Generate an Access Token**: Go to your settings and create a new access token at [huggingface.co/settings/tokens](https://huggingface.co/settings/tokens).
-3. **Accept Model User Agreements**: You must visit and accept the terms of service for the following two models:
-   * [pyannote/speaker-diarization-3.1](https://huggingface.co/pyannote/speaker-diarization-3.1)
-   * [pyannote/embedding](https://huggingface.co/pyannote/embedding)
-4. **Create a `.env` File**: In the root of the project, create a file named `.env` and add your token to it:
-   ```
-   HF_TOKEN=your_token_here
-   ```
+To record other people on a Zoom, Teams or Meet call as well as yourself, record
+from an **Aggregate Device** that combines your microphone with the call audio. By
+default the app records from any input whose name contains "Aggregate". Set
+`MEETING_DEVICE` or use `--device` to pick a different one. One-time setup:
 
-### 5. Install and Set Up Ollama (for Summarization)
-For the best summary quality, this tool uses a local LLM served by [Ollama](https://ollama.com).
+1. `brew install blackhole-2ch`
+2. In **Audio MIDI Setup**, create a **Multi-Output Device** with your speakers or
+   headphones plus BlackHole 2ch, so the call plays for you and also goes to BlackHole.
+3. Create an **Aggregate Device** with your microphone plus BlackHole 2ch.
+4. Set the meeting app's speaker to the system output: **Same as System** in Zoom,
+   the default device in Teams. Meet in a browser uses the system output already.
 
-1. **Install Ollama**: Follow the installation instructions on their website.
-2. **Pull a Model**: You need at least one model for summarization. The script tries your specified model first, then falls back through a chain of modern and lightweight models (`qwen3:4b` → `gemma3:4b` → `llama3.2` → `gemma2:2b`), skipping any you don't have installed. Long transcripts are summarized via **map-reduce** (chunk summaries → final summary) so they never overflow a small model's context window.
-   ```bash
-   # Recommended modern models (2026)
-   ollama pull qwen3:4b
-   ollama pull gemma3:4b
+You don't need to change your sound output before each meeting. When recording
+starts, the app switches the output to the Multi-Output Device that plays through
+the speakers or headphones you're using, then switches it back when you stop. If no
+Multi-Output Device includes your current speakers or headphones (for example,
+AirPods), it leaves your sound alone and tells you what to add in Audio MIDI Setup.
+macOS volume keys don't work while a Multi-Output Device is the output. Adjust the
+volume in the meeting app instead.
 
-   # Lighter-weight / fallback models
-   ollama pull llama3.2
-   ollama pull gemma2:2b
-   ```
-3. **Ensure Ollama is Running**: Before running the transcriber, make sure the Ollama application is running in the background.
+If no Aggregate device is found, the app records from the system default
+microphone and tells you so.
 
-## 🚀 Modern engine (2026) setup
+### Desktop shortcut
 
-The modern engine runs in its own environment so it never clashes with the legacy pins.
+To start recording with a double-click, save this as `Record Meeting.command` on
+your Desktop, using the path to this folder, and run `chmod +x` on it:
 
 ```bash
-# One-time: accept the gated model terms on Hugging Face (your HF_TOKEN must have access).
-#   https://huggingface.co/pyannote/speaker-diarization-community-1
-# Note: with pyannote.audio 4.0 the 3.1 pipeline also pulls shared community-1 assets,
-# so accepting community-1 is required for any diarization.
-
-# Easiest — run.sh sets up venv-modern for you:
-./run.sh --modern
-
-# Manual setup:
-python3.11 -m venv venv-modern
-source venv-modern/bin/activate
-pip install -r requirements-modern.txt
-python meeting_transcriber.py --modern
+#!/bin/bash
+cd "/path/to/meeting-transcriber" || exit 1
+marker=$(mktemp)
+./run.sh "$@"
+transcript=$(find transcriptions -name transcript.md -newer "$marker" | sort | tail -n 1)
+rm -f "$marker"
+[ -n "$transcript" ] && open -R "$transcript"  # show it in Finder
 ```
 
-You can also run the engine standalone on an existing audio file (great for validating quality):
+Double-clicking it opens Terminal and starts recording. Press Ctrl+C when the meeting
+ends, and the new transcript is shown in Finder. The first time, macOS asks whether
+Terminal may use the microphone. Allow it.
 
-```bash
-source venv-modern/bin/activate
-python modern_transcribe.py path/to/meeting.wav --debug
+## Privacy
+
+After the one-time model download, transcription makes no network requests.
+Hugging Face telemetry is turned off, and summaries come from your local Ollama.
+
+## Limitations
+
+- Speaker detection tells voices apart but does not know names. Speakers appear as
+  "Speaker 1", "Speaker 2", … in order of first appearance.
+- Up to 8 distinct speakers per recording. Larger meetings have some voices merged.
+- Cohere Transcribe 2 supports 14 languages: English, German, French, Spanish,
+  Italian, Portuguese, Dutch, Polish, Greek, Japanese, Korean, Chinese, Arabic and
+  Vietnamese. For other European languages, use
+  `--asr-model mlx-community/parakeet-tdt-0.6b-v3` (25 languages).
+
+## Troubleshooting
+
+| Problem | Fix |
+|---|---|
+| `No 'Aggregate' input found` | Create the Aggregate Device (above), or pass `--device`. |
+| "no sound" warning while recording | Check the device with `--list-devices`. In an Aggregate Device, confirm the call output goes to BlackHole. |
+| "The other people on the call won't be recorded" when recording starts | Follow the message. Usually your current speakers or headphones aren't part of the Multi-Output Device. |
+| "no call audio" while recording, or only your side is in the transcript | The meeting app isn't using the system output. Set its speaker to **Same as System** (Zoom) or the default device (Teams). |
+| "sound output changed" while recording | You plugged in headphones or picked another output. Switch back, or add that device to the Multi-Output Device. |
+| Silent recording from the desktop shortcut | Allow Terminal in **System Settings → Privacy & Security → Microphone**. |
+| `can't read …: install ffmpeg` | `brew install ffmpeg`, or convert the file to WAV. |
+| `No summary: Ollama isn't reachable` | Start the Ollama app. |
+| Summary is very slow, with an "NVFP4 build" warning | The Mac Ollama app can install NVFP4 builds, which ran at about 5 tokens per second on an M1 Pro. Run the `ollama pull …-q4_K_M` command it suggests. |
+| Transcribing takes much longer than usual | Other apps are using most of the memory. Close some, or use `--fast`. |
+
+Transcripts from older versions (`transcriptions/meeting-transcription-*.txt`) are
+left as they are. `--summarize` works on them too.
+
+## Development
+
+```
+meeting_transcriber.py   entry point (run.sh calls this)
+transcriber/
+  cli.py                 command line and recording session
+  audio.py               recording to disk, device selection, file loading
+  routing.py             sends the Mac's sound into the recording during a call
+  asr.py                 speech recognition → timed words
+  diarize.py             speaker detection → speaker turns
+  align.py               word-level speaker assignment and grouping
+  pipeline.py            audio file → transcript on disk
+  export.py              Markdown / JSON output
+  summarize.py           optional Ollama summary
+  models.py              model download and cache handling
+tests/                   unit tests
 ```
 
-If the diarization model can't be loaded (terms not accepted / offline), the modern engine
-**falls back to ASR-only** (single speaker) rather than failing the run.
-
-## 🎯 Usage
-
-### Running the Transcriber
-
-#### Using run.sh (Recommended)
-```bash
-# Show all available options
-./run.sh --help
-
-# Default usage (no live transcription)
-./run.sh
-
-# With live transcription
-./run.sh --live
-
-# With live transcription and debug mode
-./run.sh --live --debug
-
-# Using different models
-./run.sh --model openai/whisper-large-v3 --ollama-model gemma2:2b
-```
-
-#### Direct Python Usage
-```bash
-# Default: no live transcription
-python meeting_transcriber.py
-
-# Enable live transcription
-python meeting_transcriber.py --live
-
-# Enable live transcription with debug mode
-python meeting_transcriber.py --live --debug
-
-# Use different models
-python meeting_transcriber.py --model openai/whisper-large-v3 --ollama-model gemma2:2b
-```
-
-### Command-Line Options
-
-| Option | Description | Default |
-|--------|-------------|---------|
-| `--live`, `--live-transcription` | Enable live transcription preview | Disabled |
-| `--debug` | Enable debug mode for detailed processing output | Disabled |
-| `--model MODEL` | Specify Whisper model to use | `openai/whisper-medium.en` |
-| `--ollama-model MODEL` | Specify Ollama model for summarization | `llama3.2` |
-| `--help`, `-h` | Show help message | - |
-
-### Whisper Model Options
-
-| Model | Accuracy | Speed | VRAM | Notes |
-|-------|----------|-------|------|-------|
-| `openai/whisper-large-v3` | Highest | Slowest | ~10GB | Best for offline, max-quality transcription. |
-| `openai/whisper-medium.en` | Excellent | Fast | ~5GB | **Recommended for English meetings.** |
-| `openai/whisper-base` | Good | Fastest | ~1GB | Good for development or less powerful machines. |
-
-### Ollama Model Options
-
-| Model | Quality | Speed | RAM | Notes |
-|-------|---------|-------|-----|-------|
-| `llama3.2` | Excellent | Fast | ~8GB | **Recommended default.** |
-| `gemma2:2b` | Good | Fastest | ~4GB | Good for lighter-weight systems. |
-| `magistral` | Highest | Slowest | ~16GB | Best quality, requires more resources. |
-
-### What Happens During Recording
-
-1. **Recording Starts**: The app begins recording audio from your microphone
-2. **Live Preview** (if enabled): Shows real-time transcription with `[Live]:` prefix
-3. **Recording Stops**: Either after 5 minutes or when you press `Ctrl+C`
-4. **Processing**: Background processing of the full audio with ASR + Diarization
-5. **Results**: Final transcript and summary are displayed and saved to files
-
-### File Output
-
-The app creates organized files in the `transcriptions/` folder:
-
-- **`meeting-summary-{timestamp}.txt`**: AI-generated summary of the meeting
-- **`meeting-transcription-{timestamp}.txt`**: Full transcript with speaker identification
-- **`full-meeting-summary-{timestamp}.txt`**: Session summary of all meetings (created on shutdown)
-
-### Session Summary
-
-When you exit the application (Ctrl+C), it automatically:
-1. Processes any current recording
-2. Creates individual meeting summaries
-3. Generates an AI-powered session summary of all meetings
-4. Saves everything to organized files
-
-## 🔧 Troubleshooting
-
-- **"Ollama server not running"**: Make sure you have started the Ollama application before running the script.
-- **"Model not found" Error during Summary**: This means the model specified in the script (e.g., `llama3.2`) is not present in your local Ollama instance. Use `ollama pull <model_name>` to download it, or edit the script to use a model you have.
-- **Dependency Conflicts on Install**: If `pip install` fails, ensure your `torch` and `torchaudio` versions are compatible. The included `requirements.txt` should handle this.
-- **Model Access Errors**: If you see errors related to `401` or permissions, double-check that you have accepted the user agreements for both `pyannote` models and that your `HF_TOKEN` in the `.env` file is correct.
-- **Missing Words in Live Preview**: The Voice Activity Detection (VAD) threshold might be too aggressive for your microphone. You can make it more sensitive by lowering the `vad_threshold` value in the `__init__` method.
-- **Poor Speaker Identification**: Ensure your microphone provides clear audio with minimal background noise. The embedding models work best when they can get a clean sample of each person's voice.
-- **Short Audio Segment Errors**: The app automatically handles very short audio segments that might cause embedding errors.
-
-## 📝 License
-
-This project is open-source and available under the MIT License.
-
-## 🤝 Contributing
-
-Contributions are welcome! Please feel free to submit a Pull Request.
-
-## 📊 Recent Updates
-
-- ✅ **Live transcription disabled by default** for better performance
-- ✅ **Command-line options** for flexible configuration
-- ✅ **Session summary of summaries** with AI-powered analysis
-- ✅ **Improved run.sh script** with help system and validation
-- ✅ **Graceful shutdown** that always processes current recording
-- ✅ **Organized file output** in transcriptions folder
-- ✅ **Enhanced error handling** for short audio segments
+Run the tests with `.venv/bin/python -m unittest discover -s tests -t .`

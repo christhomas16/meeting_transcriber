@@ -1,0 +1,262 @@
+"""Get the call audio into the recording.
+
+The recording input is usually an Aggregate Device: your microphone plus a
+loopback device such as BlackHole. The loopback only carries the call if the
+Mac's sound output feeds it, which means the output must be a Multi-Output
+Device that includes the loopback and your speakers or headphones.
+
+While recording, CallAudio switches the sound output to such a Multi-Output
+Device, but only one that also plays through the speakers or headphones you are
+using now. It switches back afterwards. It never sends your sound somewhere
+else: if no suitable Multi-Output Device exists, it explains what to change.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import ctypes.util
+import struct
+from dataclasses import dataclass, field
+
+# --- CoreAudio (via ctypes; no extra dependency) ------------------------------
+
+SYSTEM_OBJECT = 1
+
+
+class _Address(ctypes.Structure):
+    _fields_ = [("selector", ctypes.c_uint32), ("scope", ctypes.c_uint32), ("element", ctypes.c_uint32)]
+
+
+def _fourcc(code: str) -> int:
+    return struct.unpack(">I", code.encode("ascii"))[0]
+
+
+_lib = None
+
+
+def _coreaudio():
+    global _lib
+    if _lib is None:
+        ca = ctypes.CDLL(ctypes.util.find_library("CoreAudio"))
+        cf = ctypes.CDLL(ctypes.util.find_library("CoreFoundation"))
+        addr = ctypes.POINTER(_Address)
+        u32p = ctypes.POINTER(ctypes.c_uint32)
+        ca.AudioObjectGetPropertyDataSize.argtypes = [ctypes.c_uint32, addr, ctypes.c_uint32, ctypes.c_void_p, u32p]
+        ca.AudioObjectGetPropertyData.argtypes = [ctypes.c_uint32, addr, ctypes.c_uint32, ctypes.c_void_p, u32p, ctypes.c_void_p]
+        ca.AudioObjectSetPropertyData.argtypes = [ctypes.c_uint32, addr, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p]
+        for fn in (ca.AudioObjectGetPropertyDataSize, ca.AudioObjectGetPropertyData, ca.AudioObjectSetPropertyData):
+            fn.restype = ctypes.c_int32
+        cf.CFStringGetCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_long, ctypes.c_uint32]
+        cf.CFStringGetCString.restype = ctypes.c_bool
+        cf.CFRelease.argtypes = [ctypes.c_void_p]
+        _lib = (ca, cf)
+    return _lib
+
+
+def _get(obj: int, selector: str, scope: str = "glob") -> bytes | None:
+    ca, _ = _coreaudio()
+    address = _Address(_fourcc(selector), _fourcc(scope), 0)
+    size = ctypes.c_uint32()
+    if ca.AudioObjectGetPropertyDataSize(obj, ctypes.byref(address), 0, None, ctypes.byref(size)):
+        return None
+    buf = ctypes.create_string_buffer(size.value)
+    if ca.AudioObjectGetPropertyData(obj, ctypes.byref(address), 0, None, ctypes.byref(size), buf):
+        return None
+    return buf.raw[: size.value]
+
+
+def _u32(obj: int, selector: str) -> int | None:
+    raw = _get(obj, selector)
+    return struct.unpack("I", raw[:4])[0] if raw and len(raw) >= 4 else None
+
+
+def _ids(raw: bytes | None) -> list[int]:
+    return list(struct.unpack(f"{len(raw) // 4}I", raw)) if raw else []
+
+
+def _name(obj: int) -> str:
+    raw = _get(obj, "lnam")
+    if not raw:
+        return f"device {obj}"
+    _, cf = _coreaudio()
+    ref = struct.unpack("P", raw)[0]
+    buf = ctypes.create_string_buffer(512)
+    ok = cf.CFStringGetCString(ref, buf, len(buf), 0x08000100)  # UTF-8
+    cf.CFRelease(ref)
+    return buf.value.decode("utf-8") if ok else f"device {obj}"
+
+
+def _channels(obj: int, scope: str) -> int:
+    # AudioBufferList: UInt32 count, then 16-byte AudioBuffers starting at offset 8.
+    raw = _get(obj, "slay", scope)
+    if not raw or len(raw) < 4:
+        return 0
+    count = struct.unpack("I", raw[:4])[0]
+    return sum(struct.unpack("I", raw[8 + 16 * i : 12 + 16 * i])[0] for i in range(count) if 12 + 16 * i <= len(raw))
+
+
+@dataclass
+class Device:
+    id: int
+    name: str
+    transport: str  # 'bltn' built-in, 'usb ', 'blue', 'virt' virtual, 'grup' aggregate/multi-output, ...
+    inputs: int
+    outputs: int
+    parts: list[int] = field(default_factory=list)  # sub-devices, in channel order
+
+
+def list_devices() -> dict[int, Device]:
+    devices = {}
+    for dev in _ids(_get(SYSTEM_OBJECT, "dev#")):
+        tran = _u32(dev, "tran")
+        devices[dev] = Device(
+            id=dev,
+            name=_name(dev),
+            transport=struct.pack(">I", tran).decode("ascii", "replace") if tran else "?",
+            inputs=_channels(dev, "inpt"),
+            outputs=_channels(dev, "outp"),
+            parts=_ids(_get(dev, "agrp")),
+        )
+    return devices
+
+
+def default_output() -> int | None:
+    return _u32(SYSTEM_OBJECT, "dOut")
+
+
+def set_default_output(device_id: int) -> bool:
+    ca, _ = _coreaudio()
+    address = _Address(_fourcc("dOut"), _fourcc("glob"), 0)
+    value = ctypes.c_uint32(device_id)
+    return ca.AudioObjectSetPropertyData(SYSTEM_OBJECT, ctypes.byref(address), 0, None, 4, ctypes.byref(value)) == 0
+
+
+# --- deciding what to do (pure functions; unit-tested) ----------------------------
+
+
+def loopback_ids(source: Device, devices: dict[int, Device]) -> set[int]:
+    """Virtual devices (e.g. BlackHole) whose audio `source` records."""
+    members = [devices[i] for i in source.parts if i in devices] if source.parts else [source]
+    return {d.id for d in members if d.transport == "virt" and d.outputs > 0}
+
+
+def loopback_channels(source: Device, devices: dict[int, Device]) -> list[int]:
+    """Which of `source`'s input channels carry the loopback (call) audio."""
+    loops = loopback_ids(source, devices)
+    if not source.parts:
+        return list(range(source.inputs)) if source.id in loops else []
+    channels, start = [], 0
+    for part in source.parts:
+        n = devices[part].inputs if part in devices else 0
+        if part in loops:
+            channels.extend(range(start, start + n))
+        start += n
+    return channels
+
+
+def speakers_of(output: Device, loops: set[int], devices: dict[int, Device]) -> list[Device]:
+    """The real outputs (speakers, headphones) a Multi-Output Device plays through."""
+    return [devices[p] for p in output.parts if p in devices and p not in loops and devices[p].outputs > 0]
+
+
+def feeds_loopback(output: Device, loops: set[int]) -> bool:
+    return output.id in loops or any(p in loops for p in output.parts)
+
+
+@dataclass
+class Plan:
+    action: str  # "none": no loopback in the input; "ok": already routed; "switch"; "missing"
+    target: Device | None = None
+    message: str = ""
+
+
+def plan(source: Device, devices: dict[int, Device], current_output: int | None) -> Plan:
+    loops = loopback_ids(source, devices)
+    if not loops:
+        return Plan("none")
+    loop_names = " / ".join(devices[i].name for i in sorted(loops))
+    current = devices.get(current_output)
+    if current and feeds_loopback(current, loops):
+        return Plan("ok")
+    multi = [d for d in devices.values() if feeds_loopback(d, loops) and speakers_of(d, loops, devices)]
+    if current:
+        for d in multi:
+            if current.id in d.parts:
+                return Plan("switch", target=d)
+    if multi:
+        d = multi[0]
+        plays = " + ".join(s.name for s in speakers_of(d, loops, devices))
+        where = f"Your sound is playing through {current.name}, but " if current else ""
+        return Plan("missing", message=(
+            f"{where}{d.name!r} plays through {plays}. To record the call, switch your sound "
+            f"output to {plays}, or add {current.name if current else 'your output'} to {d.name!r} in Audio MIDI Setup."))
+    return Plan("missing", message=(
+        f"No Multi-Output Device sends sound to {loop_names}. To record the call, create one in "
+        f"Audio MIDI Setup with your speakers or headphones plus {loop_names} (see the README)."))
+
+
+# --- the session object used while recording ----------------------------------
+
+
+class CallAudio:
+    """Route the Mac's sound output into the loopback for the length of a recording.
+
+    Never raises: if CoreAudio misbehaves, recording goes on without routing.
+    """
+
+    def __init__(self, input_name: str):
+        self.input_name = input_name
+        self.channels: list[int] = []  # input channels that carry the call
+        self.message = ""
+        self._good_outputs: set[int] = set()
+        self._baseline: int | None = None  # the output once recording started
+        self._restore_to: int | None = None
+        self._switched_to: int | None = None
+        self._names: dict[int, str] = {}
+
+    def start(self) -> str:
+        """Route the sound if needed. Returns a line to show the user ('' if nothing to say)."""
+        try:
+            return self._start()
+        except Exception:
+            return ""
+
+    def _start(self) -> str:
+        devices = list_devices()
+        current = default_output()
+        self._names = {i: d.name for i, d in devices.items()}
+        source = next((d for d in devices.values() if d.name == self.input_name and d.inputs), None)
+        if source is None:
+            return ""
+        loops = loopback_ids(source, devices)
+        self.channels = loopback_channels(source, devices)
+        self._good_outputs = {d.id for d in devices.values() if feeds_loopback(d, loops)}
+        p = plan(source, devices, current)
+        if p.action == "switch" and set_default_output(p.target.id):
+            self._restore_to, self._switched_to = current, p.target.id
+            self.message = f"🔈 Sound output set to {p.target.name!r} so the call is recorded (switched back when you stop)."
+        elif p.action == "missing":
+            self.message = f"⚠️  The other people on the call won't be recorded. {p.message}"
+        self._baseline = default_output()
+        return self.message
+
+    def problem(self) -> str:
+        """A warning if the sound output has moved off the loopback since recording started."""
+        if not self._good_outputs:
+            return ""
+        try:
+            current = default_output()
+        except Exception:
+            return ""
+        if current is None or current in self._good_outputs or current == self._baseline:
+            return ""  # fine, or unchanged since the start (already explained then)
+        return f"sound output changed to {self._names.get(current, 'another device')}: call not recorded"
+
+    def restore(self) -> None:
+        """Switch back, unless the user has picked another output in the meantime."""
+        try:
+            if self._switched_to is not None and default_output() == self._switched_to and self._restore_to is not None:
+                set_default_output(self._restore_to)
+        except Exception:
+            pass
+        self._switched_to = None

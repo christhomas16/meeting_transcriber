@@ -1,13 +1,13 @@
-setuptools==68.2.2
-wheel==0.41.3
-sounddevice==0.4.6
-numpy==1.24.3
-openai-whisper==20231117
-torch==2.1.0
-transformers==4.30.2
-python-dotenv==1.0.0
-pyannote.audio==3.1.1
-soundfile==0.12.1
-torchaudio==2.1.0
-scipy==1.11.2
-requests==2.31.0 
+# Meeting Transcriber -- Apple Silicon Mac, Python 3.12+.
+# run.sh installs these into .venv and reinstalls whenever this file changes.
+
+# Speech recognition (Cohere Transcribe 2 / Parakeet) and speaker diarization
+# (Nemotron 3 Diarization) on the Apple GPU. Pinned: the code uses its model APIs.
+mlx-audio==0.6.11
+
+sounddevice>=0.5.5     # recording
+soundfile>=0.14        # FLAC/WAV/MP3 reading and writing
+numpy>=2.2
+scipy>=1.14            # resampling
+huggingface_hub>=1.0   # one-time model downloads
+requests>=2.32         # optional summaries via Ollama
