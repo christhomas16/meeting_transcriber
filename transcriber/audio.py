@@ -78,6 +78,10 @@ class Recorder:
         self.frames = 0
         self.level_db = -120.0  # loudness of the most recent block, dBFS
         self.last_sound = time.monotonic()  # last time the input was above the silence floor
+        # Channels that carry the call (the loopback part of an aggregate device), and the
+        # last time they had sound. Set watch_channels any time; None = never heard.
+        self.watch_channels: list[int] = []
+        self.last_call_sound: float | None = None
         self.error: Exception | None = None
         self._queue: queue.Queue = queue.Queue()
         self._stream = None
@@ -131,6 +135,9 @@ class Recorder:
         self.level_db = 20 * math.log10(rms) if rms > 1e-6 else -120.0
         if self.level_db > self.SILENCE_DB:
             self.last_sound = time.monotonic()
+        watch = [c for c in self.watch_channels if c < indata.shape[1]]
+        if watch and frames and float(np.abs(indata[:, watch]).max()) > 10 ** (self.SILENCE_DB / 20):
+            self.last_call_sound = time.monotonic()
         if self.max_seconds and self.seconds >= self.max_seconds:
             import sounddevice as sd
 

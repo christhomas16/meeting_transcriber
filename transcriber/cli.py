@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -12,7 +13,7 @@ import traceback
 from datetime import datetime
 from pathlib import Path
 
-from . import asr, audio, diarize
+from . import asr, audio, diarize, routing
 from .export import fmt_time, read_transcript_text
 from .models import Prefetch
 from .pipeline import Options, transcribe_file
@@ -23,6 +24,11 @@ DEFAULT_OUTPUT = PROJECT_DIR / "transcriptions"
 # device that combines your mic with the call audio (e.g. via BlackHole).
 DEFAULT_DEVICE = os.environ.get("MEETING_DEVICE", "Aggregate")
 SILENCE_WARNING_AFTER = 60  # seconds
+CALL_SILENCE_WARNING_AFTER = 120  # seconds without call audio (others may just be quiet)
+
+
+class _WindowClosed(Exception):
+    """The Terminal window was closed (SIGHUP) or the process was asked to quit (SIGTERM)."""
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -138,20 +144,48 @@ def record_meeting(args, opts: Options, models: list[str]) -> int:
         shutil.rmtree(folder, ignore_errors=True)
         raise
 
+    # Send the Mac's sound into the loopback (e.g. BlackHole) so the call is recorded.
+    call = routing.CallAudio(recorder.device_name)
+    call_note = call.start()
+    recorder.watch_channels = call.channels
+
     print("─" * 64)
     print(f"🎙️  Recording from {recorder.device_name} ({recorder.channels} ch, {recorder.samplerate} Hz)")
+    if call_note:
+        print(f"   {call_note}")
     print(f"   Saving to {display(audio_path)} as it records.")
     print(f"   Press Ctrl+C when the meeting ends. (Auto-stop after {args.max_minutes:g} min.)")
     if prefetch.missing:
         print("   First run: downloading the speech models in the background (~4.5 GB).")
     print("─" * 64)
 
+    def window_closed(signum, frame):
+        raise _WindowClosed
+
+    previous = {sig: signal.signal(sig, window_closed) for sig in (signal.SIGHUP, signal.SIGTERM)}
+    closed = False
     try:
-        _show_recording_status(recorder)
+        _show_recording_status(recorder, call)
     except KeyboardInterrupt:
         pass
+    except _WindowClosed:
+        closed = True
     finally:
         recorder.stop()
+        call.restore()
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+    if closed:
+        # No terminal left to talk to: finish the transcript quietly in the background.
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull, 1)
+        os.dup2(devnull, 2)
+        if recorder.seconds < 1:
+            shutil.rmtree(folder, ignore_errors=True)
+            return 1
+        return _process(audio_path, folder, args, opts, prefetch, created=started)
     print()
 
     if recorder.error:
@@ -163,7 +197,9 @@ def record_meeting(args, opts: Options, models: list[str]) -> int:
     print(f"💾 Saved {fmt_time(recorder.seconds, long=True)} of audio: {display(audio_path)}")
     if time.monotonic() - recorder.last_sound > recorder.seconds - 1:
         print("⚠️  The input was silent the whole time — check the device (./run.sh --list-devices).")
-
+    elif call.channels and recorder.last_call_sound is None:
+        print("⚠️  No call audio reached the recording, only your microphone. In Zoom/Teams/Meet,")
+        print("   set the speaker to the system default (\"Same as System\").")
     return _process(audio_path, folder, args, opts, prefetch, created=started)
 
 
@@ -195,7 +231,8 @@ def _process(audio_path: Path, folder: Path, args, opts: Options, prefetch: Pref
     md = folder / "transcript.md"
     took = time.monotonic() - started
     print(f"\n✅ Transcript: {display(md)}")
-    print(f"   {len(transcript.speakers)} speakers · {fmt_time(transcript.duration, long=True)} of audio · processed in {fmt_time(took)}")
+    n = len(transcript.speakers)
+    print(f"   {n} speaker{'' if n == 1 else 's'} · {fmt_time(transcript.duration, long=True)} of audio · processed in {fmt_time(took)}")
 
     if args.copy:
         copy_to_clipboard(md.read_text(encoding="utf-8"))
@@ -265,19 +302,36 @@ def new_meeting_folder(root: Path, when: datetime) -> Path:
     return folder
 
 
-def _show_recording_status(recorder: audio.Recorder) -> None:
+def _show_recording_status(recorder: audio.Recorder, call: routing.CallAudio) -> None:
     tty = sys.stdout.isatty()
     last_print = 0.0
+    started = time.monotonic()
+    last_check, problem = 0.0, ""
     while recorder.running:
         time.sleep(0.5)
-        quiet_for = time.monotonic() - recorder.last_sound
-        warn = f"  ⚠️  no sound for {fmt_time(quiet_for)}" if quiet_for > SILENCE_WARNING_AFTER else ""
+        now = time.monotonic()
+        if now - last_check > 2:  # did the sound output move (e.g. headphones plugged in)?
+            last_check = now
+            new_problem = call.problem()
+            if new_problem and new_problem != problem:
+                print(f"\n⚠️  {new_problem[0].upper() + new_problem[1:]}. Switch it back to keep recording the call.", flush=True)
+            problem = new_problem
+        quiet_for = now - recorder.last_sound
+        call_quiet_for = now - (recorder.last_call_sound or started)
+        if problem:
+            warn = "  ⚠️  call not recorded"
+        elif quiet_for > SILENCE_WARNING_AFTER:
+            warn = f"  ⚠️  no sound for {fmt_time(quiet_for)}"
+        elif call.channels and call_quiet_for > CALL_SILENCE_WARNING_AFTER:
+            warn = f"  ⚠️  no call audio for {fmt_time(call_quiet_for)}"
+        else:
+            warn = ""
         line = f"● REC {fmt_time(recorder.seconds, long=True)}  {audio.level_bar(recorder.level_db)} {recorder.level_db:4.0f} dB{warn}"
         if tty:
             print(f"\r{line:<72}", end="", flush=True)
-        elif time.monotonic() - last_print > 300:
+        elif now - last_print > 300:
             print(line, flush=True)
-            last_print = time.monotonic()
+            last_print = now
     if recorder.seconds >= (recorder.max_seconds or float("inf")) - 1:
         print(f"\n⏱  Reached the {recorder.max_seconds / 60:g}-minute limit; stopped recording.")
 

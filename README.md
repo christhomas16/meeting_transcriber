@@ -102,9 +102,11 @@ dependencies automatically whenever `requirements.txt` changes.
 | Download the models ahead of time | `./run.sh --download-models` |
 | All options | `./run.sh --help` |
 
-While recording, a status line shows the elapsed time and input level. If the input
-stays silent for a minute it warns you, which usually means the wrong device is
-selected. Recording stops automatically after 3 hours (`--max-minutes` changes this).
+While recording, a status line shows the elapsed time and input level. It warns you
+if the input stays silent for a minute (usually the wrong device), or if no call audio
+arrives for two minutes. Recording stops automatically after 3 hours (`--max-minutes`
+changes this). Closing the window also stops the recording, and the transcript is still
+written.
 
 If processing is interrupted or fails, the recording is already saved. Finish it with:
 
@@ -121,12 +123,40 @@ default the app records from any input whose name contains "Aggregate". Set
 
 1. `brew install blackhole-2ch`
 2. In **Audio MIDI Setup**, create a **Multi-Output Device** with your speakers or
-   headphones plus BlackHole 2ch. Select it as the system output so you hear the
-   call and it also goes to BlackHole.
+   headphones plus BlackHole 2ch, so the call plays for you and also goes to BlackHole.
 3. Create an **Aggregate Device** with your microphone plus BlackHole 2ch.
+4. Set the meeting app's speaker to the system output: **Same as System** in Zoom,
+   the default device in Teams. Meet in a browser uses the system output already.
+
+You don't need to change your sound output before each meeting. When recording
+starts, the app switches the output to the Multi-Output Device that plays through
+the speakers or headphones you're using, then switches it back when you stop. If no
+Multi-Output Device includes your current speakers or headphones (for example,
+AirPods), it leaves your sound alone and tells you what to add in Audio MIDI Setup.
+macOS volume keys don't work while a Multi-Output Device is the output. Adjust the
+volume in the meeting app instead.
 
 If no Aggregate device is found, the app records from the system default
 microphone and tells you so.
+
+### Desktop shortcut
+
+To start recording with a double-click, save this as `Record Meeting.command` on
+your Desktop, using the path to this folder, and run `chmod +x` on it:
+
+```bash
+#!/bin/bash
+cd "/path/to/meeting-transcriber" || exit 1
+marker=$(mktemp)
+./run.sh "$@"
+transcript=$(find transcriptions -name transcript.md -newer "$marker" | sort | tail -n 1)
+rm -f "$marker"
+[ -n "$transcript" ] && open -R "$transcript"  # show it in Finder
+```
+
+Double-clicking it opens Terminal and starts recording. Press Ctrl+C when the meeting
+ends, and the new transcript is shown in Finder. The first time, macOS asks whether
+Terminal may use the microphone. Allow it.
 
 ## Privacy
 
@@ -149,7 +179,10 @@ Hugging Face telemetry is turned off, and summaries come from your local Ollama.
 |---|---|
 | `No 'Aggregate' input found` | Create the Aggregate Device (above), or pass `--device`. |
 | "no sound" warning while recording | Check the device with `--list-devices`. In an Aggregate Device, confirm the call output goes to BlackHole. |
-| Only your side of the call is in the transcript | The system output isn't routed to BlackHole. Select the Multi-Output Device as output. |
+| "The other people on the call won't be recorded" when recording starts | Follow the message. Usually your current speakers or headphones aren't part of the Multi-Output Device. |
+| "no call audio" while recording, or only your side is in the transcript | The meeting app isn't using the system output. Set its speaker to **Same as System** (Zoom) or the default device (Teams). |
+| "sound output changed" while recording | You plugged in headphones or picked another output. Switch back, or add that device to the Multi-Output Device. |
+| Silent recording from the desktop shortcut | Allow Terminal in **System Settings → Privacy & Security → Microphone**. |
 | `can't read …: install ffmpeg` | `brew install ffmpeg`, or convert the file to WAV. |
 | `No summary: Ollama isn't reachable` | Start the Ollama app. |
 | Summary is very slow, with an "NVFP4 build" warning | The Mac Ollama app can install NVFP4 builds, which ran at about 5 tokens per second on an M1 Pro. Run the `ollama pull …-q4_K_M` command it suggests. |
@@ -165,6 +198,7 @@ meeting_transcriber.py   entry point (run.sh calls this)
 transcriber/
   cli.py                 command line and recording session
   audio.py               recording to disk, device selection, file loading
+  routing.py             sends the Mac's sound into the recording during a call
   asr.py                 speech recognition → timed words
   diarize.py             speaker detection → speaker turns
   align.py               word-level speaker assignment and grouping

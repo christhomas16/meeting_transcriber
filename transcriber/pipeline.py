@@ -83,7 +83,8 @@ def transcribe_file(
         with step("Identifying speakers") as s:
             diarizer = Diarizer(str(prefetch.path(opts.diarization_model)), opts.diarization_model)
             turns = diarizer.diarize(audio)
-            s["note"] = f"{len({t.speaker for t in turns})} speakers found"
+            n = len({t.speaker for t in turns})
+            s["note"] = f"{n} speaker{'' if n == 1 else 's'} found"
         timings["diarize"] = s["seconds"]
         del diarizer
         _free_gpu_memory()
