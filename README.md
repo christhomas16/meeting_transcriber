@@ -133,8 +133,11 @@ starts, the app switches the output to the Multi-Output Device that plays throug
 the speakers or headphones you're using, then switches it back when you stop. If no
 Multi-Output Device includes your current speakers or headphones (for example,
 AirPods), it leaves your sound alone and tells you what to add in Audio MIDI Setup.
-macOS volume keys don't work while a Multi-Output Device is the output. Adjust the
-volume in the meeting app instead.
+macOS volume keys don't work while a Multi-Output Device is the output, because
+macOS gives that kind of device no volume control. Instead, press **↑ / ↓** (or
+**+ / −**) in the recorder window. This turns your speakers or headphones up or
+down, and the status line shows the level (🔊 50%). The recording level stays
+the same: BlackHole is never changed.
 
 If no Aggregate device is found, the app records from the system default
 microphone and tells you so.

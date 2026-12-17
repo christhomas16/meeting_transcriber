@@ -26,6 +26,32 @@ def setup(**overrides) -> dict[int, Device]:
     return devices
 
 
+
+class Volume(unittest.TestCase):
+    def test_turns_the_speakers_in_the_multi_output_never_blackhole(self):
+        d = setup()
+        loops = routing.loopback_ids(d[AGGREGATE], d)
+        self.assertEqual([x.id for x in routing.listening_devices(d[MULTI], loops, d)], [SPEAKERS])
+        self.assertEqual([x.id for x in routing.listening_devices(d[HEADPHONES], loops, d)], [HEADPHONES])
+        self.assertEqual(routing.listening_devices(d[LOOP], loops, d), [])
+        # Even when the recording input has no loopback, BlackHole's volume is left alone.
+        self.assertEqual([x.id for x in routing.listening_devices(d[MULTI], set(), d)], [SPEAKERS])
+        self.assertEqual(routing.listening_devices(None, loops, d), [])
+
+    def test_steps_like_the_volume_keys_and_stays_in_range(self):
+        self.assertEqual(routing.step_volume(0.5, 1), 0.5625)
+        self.assertEqual(routing.step_volume(0.62, -1), 0.5625)  # snaps to the key grid
+        self.assertEqual(routing.step_volume(0.97, 3), 1.0)
+        self.assertEqual(routing.step_volume(0.05, -2), 0.0)
+
+    def test_reads_arrow_and_plus_minus_keys(self):
+        from transcriber.cli import volume_steps
+
+        self.assertEqual(volume_steps(b"\x1b[A\x1b[A"), 2)
+        self.assertEqual(volume_steps(b"\x1bOB-"), -2)
+        self.assertEqual(volume_steps(b"+=_x\x1b[C q"), 1)
+        self.assertEqual(volume_steps(b""), 0)
+
 class Plan(unittest.TestCase):
     def test_call_channels_follow_the_aggregate_order(self):
         d = setup()
