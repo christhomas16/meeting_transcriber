@@ -397,7 +397,10 @@ def _show_recording_status(recorder: audio.Recorder, call: routing.CallAudio, ke
         speaker = f"  🔊 {round(volume * 100)}%" if volume is not None else ""
         line = f"● REC {fmt_time(recorder.seconds, long=True)}  {audio.level_bar(recorder.level_db)} {recorder.level_db:4.0f} dB{speaker}{warn}"
         if tty:
-            print(f"\r{line:<80}", end="", flush=True)
+            # Rewrite the line in place: clear it, then write. Line wrap is off while writing,
+            # so a line wider than the window (emoji take two columns) is cut at the edge
+            # instead of spilling onto a new row, which would scroll on every update.
+            print(f"\r\x1b[?7l\x1b[K{line}\x1b[?7h", end="", flush=True)
         elif now - last_print > 300:
             print(line, flush=True)
             last_print = now
