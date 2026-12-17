@@ -9,6 +9,9 @@ While recording, CallAudio switches the sound output to such a Multi-Output
 Device, but only one that also plays through the speakers or headphones you are
 using now. It switches back afterwards. It never sends your sound somewhere
 else: if no suitable Multi-Output Device exists, it explains what to change.
+
+It also watches for meeting apps that play to a speaker directly (their own
+speaker setting), which skips the loopback even when the Mac's output is right.
 """
 
 from __future__ import annotations
@@ -78,16 +81,22 @@ def _ids(raw: bytes | None) -> list[int]:
     return list(struct.unpack(f"{len(raw) // 4}I", raw)) if raw else []
 
 
-def _name(obj: int) -> str:
-    raw = _get(obj, "lnam")
-    if not raw:
-        return f"device {obj}"
+def _cfstring(raw: bytes | None) -> str | None:
+    """Decode (and release) a CFString returned by a property read."""
+    if not raw or len(raw) < ctypes.sizeof(ctypes.c_void_p):
+        return None
     _, cf = _coreaudio()
-    ref = struct.unpack("P", raw)[0]
+    ref = struct.unpack("P", raw[: ctypes.sizeof(ctypes.c_void_p)])[0]
+    if not ref:
+        return None
     buf = ctypes.create_string_buffer(512)
     ok = cf.CFStringGetCString(ref, buf, len(buf), 0x08000100)  # UTF-8
     cf.CFRelease(ref)
-    return buf.value.decode("utf-8") if ok else f"device {obj}"
+    return buf.value.decode("utf-8") if ok else None
+
+
+def _name(obj: int) -> str:
+    return _cfstring(_get(obj, "lnam")) or f"device {obj}"
 
 
 def _channels(obj: int, scope: str) -> int:
@@ -135,6 +144,51 @@ def set_default_output(device_id: int) -> bool:
     return ca.AudioObjectSetPropertyData(SYSTEM_OBJECT, ctypes.byref(address), 0, None, 4, ctypes.byref(value)) == 0
 
 
+@dataclass
+class Player:
+    """A process that is playing sound right now."""
+
+    pid: int
+    bundle_id: str
+    outputs: list[int]  # devices it plays to (a Multi-Output Device shows as its parts)
+
+
+def playing_processes() -> list[Player]:
+    """Processes playing sound, and where (macOS 14 and later; empty on older systems)."""
+    players = []
+    for obj in _ids(_get(SYSTEM_OBJECT, "prs#")):
+        if not _u32(obj, "piro"):  # not playing anything
+            continue
+        players.append(Player(
+            pid=_u32(obj, "ppid") or 0,
+            bundle_id=_cfstring(_get(obj, "pbid")) or "",
+            outputs=_ids(_get(obj, "pdv#", "outp")),
+        ))
+    return players
+
+
+def app_from_path(path: str) -> str | None:
+    """'/Applications/Microsoft Teams.app/Contents/…/modulehost' -> 'Microsoft Teams'."""
+    for part in path.split("/"):
+        if part.endswith(".app") and len(part) > 4:
+            return part[:-4]
+    return None
+
+
+def app_name(pid: int, bundle_id: str = "") -> str:
+    """The app a process belongs to, as people know it (helpers count as their app)."""
+    try:
+        libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
+        buf = ctypes.create_string_buffer(4096)
+        if libproc.proc_pidpath(ctypes.c_int(pid), buf, ctypes.c_uint32(len(buf))) > 0:
+            name = app_from_path(buf.value.decode("utf-8", "replace"))
+            if name:
+                return name
+    except Exception:
+        pass
+    return bundle_id or f"process {pid}"
+
+
 def _volume_elements(device_id: int, outputs: int) -> list[int]:
     """Where a device's output volume can be set: the master (0), else each channel."""
     ca, _ = _coreaudio()
@@ -173,6 +227,40 @@ def set_volume(device_id: int, elements: list[int], level: float) -> bool:
 
 
 # --- deciding what to do (pure functions; unit-tested) ----------------------------
+
+
+@dataclass
+class Bypass:
+    """An app playing straight to speakers/headphones, so the recording misses it."""
+
+    app: str
+    devices: list[str]  # where it plays instead
+    target: str  # the output it should use
+
+    @property
+    def advice(self) -> str:
+        return f"In {self.app}, set the speaker to {self.target!r} (or the system default)."
+
+    @property
+    def message(self) -> str:
+        return f"{self.app} is playing to {' + '.join(self.devices)}, so the call isn't recorded. {self.advice}"
+
+
+def bypassing_players(players: list[Player], loops: set[int], good_outputs: set[int],
+                      devices: dict[int, Device]) -> list[tuple[Player, list[Device]]]:
+    """Players whose sound reaches real speakers/headphones but not the loopback.
+
+    Players that also feed the loopback are fine, and so are ones that only use
+    virtual devices (e.g. Zoom's or Teams' own audio drivers).
+    """
+    found = []
+    for p in players:
+        if any(o in loops or o in good_outputs for o in p.outputs):
+            continue
+        real = [devices[o] for o in p.outputs if o in devices and devices[o].transport != "virt"]
+        if real:
+            found.append((p, real))
+    return found
 
 
 VOLUME_STEP = 1 / 16  # same step as the Mac's volume keys
@@ -312,6 +400,28 @@ class CallAudio:
         if current is None or current in self._good_outputs or current == self._baseline:
             return ""  # fine, or unchanged since the start (already explained then)
         return f"sound output changed to {self._names.get(current, 'another device')}: call not recorded"
+
+    def bypasses(self) -> dict[str, Bypass]:
+        """Apps playing the call straight to a speaker (skipping the recording), by app name.
+
+        Only checked while the Mac's sound output is routed into the recording;
+        otherwise problem() or the start message already explains what's wrong.
+        """
+        if not self._loops:
+            return {}
+        try:
+            current = default_output()
+            if current not in self._good_outputs:
+                return {}
+            devices = list_devices()
+            target = devices[current].name if current in devices else "the Multi-Output Device"
+            found: dict[str, Bypass] = {}
+            for player, real in bypassing_players(playing_processes(), self._loops, self._good_outputs, devices):
+                app = app_name(player.pid, player.bundle_id)
+                found.setdefault(app, Bypass(app, [d.name for d in real], target))
+            return found
+        except Exception:
+            return {}
 
     # --- volume: a Multi-Output Device has none, so the volume keys stop working ---
 

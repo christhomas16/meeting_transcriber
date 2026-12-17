@@ -51,6 +51,55 @@ def volume_steps(data: bytes) -> int:
     return steps
 
 
+class BypassWatch:
+    """Turns the repeated "is an app skipping the recording?" checks into one-time messages.
+
+    An app has to be seen twice in a row (about 4 s) before it's reported, so a short
+    sound such as a notification doesn't cause a warning. Each app is reported once.
+    """
+
+    def __init__(self):
+        self.reported: dict[str, routing.Bypass] = {}
+        self.active = False  # an app is skipping the recording right now
+        self._streak: dict[str, int] = {}
+        self._cleared_at: float | None = None
+
+    def update(self, found: dict[str, routing.Bypass], now: float) -> list[str]:
+        """Record one check; returns the warnings to show."""
+        self._streak = {app: self._streak.get(app, 0) + 1 for app in found}
+        messages = []
+        for app, bypass in found.items():
+            if self._streak[app] >= 2 and app not in self.reported:
+                self.reported[app] = bypass
+                messages.append(f"⚠️  {bypass.message}")
+        active = any(n >= 2 for n in self._streak.values())
+        if self.active and not active:
+            self._cleared_at = now
+        elif active:
+            self._cleared_at = None
+        self.active = active
+        return messages
+
+    def fixed(self, last_call_sound: float | None) -> bool:
+        """True once, when call audio arrives after a reported app stopped skipping the recording."""
+        if self._cleared_at is not None and last_call_sound is not None and last_call_sound > self._cleared_at:
+            self._cleared_at = None
+            return True
+        return False
+
+    def summary(self, got_call_audio: bool) -> list[str]:
+        """Lines for the end of the recording."""
+        lines = []
+        for b in self.reported.values():
+            where = " + ".join(b.devices)
+            if not got_call_audio:
+                lines.append(f"⚠️  No call audio reached the recording: {b.app} played to {where}. {b.advice}")
+            else:
+                line = f"⚠️  For part of the meeting {b.app} played to {where}, so that part only has what your mic picked up."
+                lines.append(f"{line} {b.advice}" if self.active else line)
+        return lines
+
+
 class _Keys:
     """Read single keys from the Terminal without waiting for Enter. Ctrl+C still works."""
 
@@ -226,9 +275,10 @@ def record_meeting(args, opts: Options, models: list[str]) -> int:
 
     previous = {sig: signal.signal(sig, window_closed) for sig in (signal.SIGHUP, signal.SIGTERM)}
     closed = False
+    watch = BypassWatch()
     try:
         with _Keys() as keys:
-            _show_recording_status(recorder, call, keys)
+            _show_recording_status(recorder, call, keys, watch)
     except KeyboardInterrupt:
         pass
     except _WindowClosed:
@@ -260,6 +310,9 @@ def record_meeting(args, opts: Options, models: list[str]) -> int:
     print(f"💾 Saved {fmt_time(recorder.seconds, long=True)} of audio: {display(audio_path)}")
     if time.monotonic() - recorder.last_sound > recorder.seconds - 1:
         print("⚠️  The input was silent the whole time — check the device (./run.sh --list-devices).")
+    elif watch.reported:
+        for line in watch.summary(got_call_audio=recorder.last_call_sound is not None):
+            print(line)
     elif call.channels and recorder.last_call_sound is None:
         print("⚠️  No call audio reached the recording, only your microphone. In Zoom/Teams/Meet,")
         print("   set the speaker to the system default (\"Same as System\").")
@@ -365,7 +418,9 @@ def new_meeting_folder(root: Path, when: datetime) -> Path:
     return folder
 
 
-def _show_recording_status(recorder: audio.Recorder, call: routing.CallAudio, keys: _Keys | None = None) -> None:
+def _show_recording_status(recorder: audio.Recorder, call: routing.CallAudio, keys: _Keys | None = None,
+                           watch: BypassWatch | None = None) -> None:
+    watch = watch or BypassWatch()
     tty = sys.stdout.isatty()
     last_print = 0.0
     started = time.monotonic()
@@ -382,11 +437,16 @@ def _show_recording_status(recorder: audio.Recorder, call: routing.CallAudio, ke
             if new_problem and new_problem != problem:
                 print(f"\n⚠️  {new_problem[0].upper() + new_problem[1:]}. Switch it back to keep recording the call.", flush=True)
             problem = new_problem
+            # Is a meeting app playing straight to a speaker, skipping the recording?
+            for message in watch.update({} if problem else call.bypasses(), now):
+                print(f"\n{message}", flush=True)
             if keys and keys.fd is not None:
                 volume = call.volume()  # also picks up changes made elsewhere
+        if watch.fixed(recorder.last_call_sound):
+            print("\n✅ Call audio is reaching the recording now.", flush=True)
         quiet_for = now - recorder.last_sound
         call_quiet_for = now - (recorder.last_call_sound or started)
-        if problem:
+        if problem or watch.active:
             warn = "  ⚠️  call not recorded"
         elif quiet_for > SILENCE_WARNING_AFTER:
             warn = f"  ⚠️  no sound for {fmt_time(quiet_for)}"

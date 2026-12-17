@@ -133,6 +133,9 @@ starts, the app switches the output to the Multi-Output Device that plays throug
 the speakers or headphones you're using, then switches it back when you stop. If no
 Multi-Output Device includes your current speakers or headphones (for example,
 AirPods), it leaves your sound alone and tells you what to add in Audio MIDI Setup.
+It also warns, naming the app, if a meeting app plays to your speakers directly
+(its own speaker setting), which skips the recording, and confirms once the call
+audio comes through.
 macOS volume keys don't work while a Multi-Output Device is the output, because
 macOS gives that kind of device no volume control. Instead, press **↑ / ↓** (or
 **+ / −**) in the recorder window. This turns your speakers or headphones up or
@@ -184,6 +187,7 @@ Hugging Face telemetry is turned off, and summaries come from your local Ollama.
 | "no sound" warning while recording | Check the device with `--list-devices`. In an Aggregate Device, confirm the call output goes to BlackHole. |
 | "The other people on the call won't be recorded" when recording starts | Follow the message. Usually your current speakers or headphones aren't part of the Multi-Output Device. |
 | "no call audio" while recording, or only your side is in the transcript | The meeting app isn't using the system output. Set its speaker to **Same as System** (Zoom) or the default device (Teams). |
+| "*App* is playing to MacBook Pro Speakers, so the call isn't recorded" | That meeting app has its own speaker setting. In its audio settings, set the speaker to your Multi-Output Device (or the system default). You don't need to stop recording; a ✅ line confirms when the call comes through. |
 | "sound output changed" while recording | You plugged in headphones or picked another output. Switch back, or add that device to the Multi-Output Device. |
 | Silent recording from the desktop shortcut | Allow Terminal in **System Settings → Privacy & Security → Microphone**. |
 | `can't read …: install ffmpeg` | `brew install ffmpeg`, or convert the file to WAV. |
