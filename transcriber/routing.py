@@ -44,7 +44,11 @@ def _coreaudio():
         ca.AudioObjectGetPropertyDataSize.argtypes = [ctypes.c_uint32, addr, ctypes.c_uint32, ctypes.c_void_p, u32p]
         ca.AudioObjectGetPropertyData.argtypes = [ctypes.c_uint32, addr, ctypes.c_uint32, ctypes.c_void_p, u32p, ctypes.c_void_p]
         ca.AudioObjectSetPropertyData.argtypes = [ctypes.c_uint32, addr, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p]
-        for fn in (ca.AudioObjectGetPropertyDataSize, ca.AudioObjectGetPropertyData, ca.AudioObjectSetPropertyData):
+        ca.AudioObjectHasProperty.argtypes = [ctypes.c_uint32, addr]
+        ca.AudioObjectHasProperty.restype = ctypes.c_ubyte
+        ca.AudioObjectIsPropertySettable.argtypes = [ctypes.c_uint32, addr, ctypes.POINTER(ctypes.c_ubyte)]
+        for fn in (ca.AudioObjectGetPropertyDataSize, ca.AudioObjectGetPropertyData, ca.AudioObjectSetPropertyData,
+                   ca.AudioObjectIsPropertySettable):
             fn.restype = ctypes.c_int32
         cf.CFStringGetCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_long, ctypes.c_uint32]
         cf.CFStringGetCString.restype = ctypes.c_bool
@@ -131,7 +135,63 @@ def set_default_output(device_id: int) -> bool:
     return ca.AudioObjectSetPropertyData(SYSTEM_OBJECT, ctypes.byref(address), 0, None, 4, ctypes.byref(value)) == 0
 
 
+def _volume_elements(device_id: int, outputs: int) -> list[int]:
+    """Where a device's output volume can be set: the master (0), else each channel."""
+    ca, _ = _coreaudio()
+
+    def settable(element: int) -> bool:
+        address = _Address(_fourcc("volm"), _fourcc("outp"), element)
+        if not ca.AudioObjectHasProperty(device_id, ctypes.byref(address)):
+            return False
+        ok = ctypes.c_ubyte()
+        return ca.AudioObjectIsPropertySettable(device_id, ctypes.byref(address), ctypes.byref(ok)) == 0 and bool(ok.value)
+
+    if settable(0):
+        return [0]
+    return [e for e in range(1, outputs + 1) if settable(e)]
+
+
+def get_volume(device_id: int, elements: list[int]) -> float | None:
+    ca, _ = _coreaudio()
+    levels = []
+    for element in elements:
+        address = _Address(_fourcc("volm"), _fourcc("outp"), element)
+        size, value = ctypes.c_uint32(4), ctypes.c_float()
+        if ca.AudioObjectGetPropertyData(device_id, ctypes.byref(address), 0, None, ctypes.byref(size), ctypes.byref(value)) == 0:
+            levels.append(value.value)
+    return max(levels) if levels else None
+
+
+def set_volume(device_id: int, elements: list[int], level: float) -> bool:
+    ca, _ = _coreaudio()
+    value = ctypes.c_float(level)
+    results = [
+        ca.AudioObjectSetPropertyData(device_id, ctypes.byref(_Address(_fourcc("volm"), _fourcc("outp"), e)), 0, None, 4, ctypes.byref(value))
+        for e in elements
+    ]
+    return bool(results) and all(r == 0 for r in results)
+
+
 # --- deciding what to do (pure functions; unit-tested) ----------------------------
+
+
+VOLUME_STEP = 1 / 16  # same step as the Mac's volume keys
+
+
+def step_volume(level: float, steps: int) -> float:
+    """Move `level` (0–1) by whole volume-key steps, snapping to the same grid as the keys."""
+    return min(1.0, max(0.0, round(level * 16 + steps) / 16))
+
+
+def listening_devices(output: Device | None, loops: set[int], devices: dict[int, Device]) -> list[Device]:
+    """What you actually hear through: the speakers/headphones inside a Multi-Output Device,
+    or the output itself. Never a virtual device such as BlackHole, so the recording level
+    isn't touched."""
+    if output is None:
+        return []
+    heard = speakers_of(output, loops, devices) if output.parts else [output]
+    return [d for d in heard if d.id not in loops and d.transport != "virt"]
+
 
 
 def loopback_ids(source: Device, devices: dict[int, Device]) -> set[int]:
@@ -213,6 +273,7 @@ class CallAudio:
         self._restore_to: int | None = None
         self._switched_to: int | None = None
         self._names: dict[int, str] = {}
+        self._loops: set[int] = set()
 
     def start(self) -> str:
         """Route the sound if needed. Returns a line to show the user ('' if nothing to say)."""
@@ -228,7 +289,7 @@ class CallAudio:
         source = next((d for d in devices.values() if d.name == self.input_name and d.inputs), None)
         if source is None:
             return ""
-        loops = loopback_ids(source, devices)
+        loops = self._loops = loopback_ids(source, devices)
         self.channels = loopback_channels(source, devices)
         self._good_outputs = {d.id for d in devices.values() if feeds_loopback(d, loops)}
         p = plan(source, devices, current)
@@ -251,6 +312,39 @@ class CallAudio:
         if current is None or current in self._good_outputs or current == self._baseline:
             return ""  # fine, or unchanged since the start (already explained then)
         return f"sound output changed to {self._names.get(current, 'another device')}: call not recorded"
+
+    # --- volume: a Multi-Output Device has none, so the volume keys stop working ---
+
+    def _volume_targets(self) -> list[tuple[int, list[int]]]:
+        devices = list_devices()
+        targets = []
+        for d in listening_devices(devices.get(default_output()), self._loops, devices):
+            elements = _volume_elements(d.id, d.outputs)
+            if elements:
+                targets.append((d.id, elements))
+        return targets
+
+    def volume(self) -> float | None:
+        """The volume you hear at (0–1), or None if it can't be read."""
+        try:
+            levels = [v for i, e in self._volume_targets() if (v := get_volume(i, e)) is not None]
+        except Exception:
+            return None
+        return max(levels) if levels else None
+
+    def change_volume(self, steps: int) -> float | None:
+        """Turn the speakers/headphones up or down by volume-key steps. Returns the new level."""
+        try:
+            targets = self._volume_targets()
+            levels = [v for i, e in targets if (v := get_volume(i, e)) is not None]
+            if not levels:
+                return None
+            level = step_volume(max(levels), steps)
+            for device_id, elements in targets:
+                set_volume(device_id, elements, level)
+            return level
+        except Exception:
+            return None
 
     def restore(self) -> None:
         """Switch back, unless the user has picked another output in the meantime."""

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import select
 import shutil
 import signal
 import subprocess
@@ -29,6 +30,65 @@ CALL_SILENCE_WARNING_AFTER = 120  # seconds without call audio (others may just 
 
 class _WindowClosed(Exception):
     """The Terminal window was closed (SIGHUP) or the process was asked to quit (SIGTERM)."""
+
+
+# Keys that turn the volume up (+1) or down (-1); the arrows in both Terminal key modes.
+_VOLUME_KEYS = {b"\x1b[A": 1, b"\x1bOA": 1, b"\x1b[B": -1, b"\x1bOB": -1,
+                b"+": 1, b"=": 1, b"-": -1, b"_": -1}
+
+
+def volume_steps(data: bytes) -> int:
+    """Net volume steps in the keys typed (↑/+ up, ↓/- down); everything else is ignored."""
+    steps, i = 0, 0
+    while i < len(data):
+        for key, step in _VOLUME_KEYS.items():
+            if data.startswith(key, i):
+                steps += step
+                i += len(key)
+                break
+        else:
+            i += 1
+    return steps
+
+
+class _Keys:
+    """Read single keys from the Terminal without waiting for Enter. Ctrl+C still works."""
+
+    def __init__(self):
+        self.fd: int | None = None
+        self._saved = None
+
+    def __enter__(self):
+        try:
+            import termios
+            import tty
+
+            if sys.stdin.isatty():
+                fd = sys.stdin.fileno()
+                self._saved = termios.tcgetattr(fd)
+                tty.setcbreak(fd)
+                self.fd = fd
+        except Exception:
+            self.fd = None
+        return self
+
+    def __exit__(self, *exc):
+        if self.fd is not None:
+            try:
+                import termios
+
+                termios.tcsetattr(self.fd, termios.TCSANOW, self._saved)
+            except Exception:
+                pass  # the window may already be gone
+            self.fd = None
+
+    def wait(self, timeout: float) -> bytes:
+        """Wait up to `timeout` seconds; return whatever was typed."""
+        if self.fd is None:
+            time.sleep(timeout)
+            return b""
+        ready, _, _ = select.select([self.fd], [], [], timeout)
+        return os.read(self.fd, 64) if ready else b""
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -155,6 +215,8 @@ def record_meeting(args, opts: Options, models: list[str]) -> int:
         print(f"   {call_note}")
     print(f"   Saving to {display(audio_path)} as it records.")
     print(f"   Press Ctrl+C when the meeting ends. (Auto-stop after {args.max_minutes:g} min.)")
+    if sys.stdin.isatty() and call.volume() is not None:
+        print("   Press ↑ / ↓ in this window to change your speaker volume.")
     if prefetch.missing:
         print("   First run: downloading the speech models in the background (~4.5 GB).")
     print("─" * 64)
@@ -165,7 +227,8 @@ def record_meeting(args, opts: Options, models: list[str]) -> int:
     previous = {sig: signal.signal(sig, window_closed) for sig in (signal.SIGHUP, signal.SIGTERM)}
     closed = False
     try:
-        _show_recording_status(recorder, call)
+        with _Keys() as keys:
+            _show_recording_status(recorder, call, keys)
     except KeyboardInterrupt:
         pass
     except _WindowClosed:
@@ -302,13 +365,16 @@ def new_meeting_folder(root: Path, when: datetime) -> Path:
     return folder
 
 
-def _show_recording_status(recorder: audio.Recorder, call: routing.CallAudio) -> None:
+def _show_recording_status(recorder: audio.Recorder, call: routing.CallAudio, keys: _Keys | None = None) -> None:
     tty = sys.stdout.isatty()
     last_print = 0.0
     started = time.monotonic()
     last_check, problem = 0.0, ""
+    volume = call.volume() if keys and keys.fd is not None else None
     while recorder.running:
-        time.sleep(0.5)
+        steps = volume_steps(keys.wait(0.5)) if keys else (time.sleep(0.5) or 0)
+        if steps:
+            volume = call.change_volume(steps)
         now = time.monotonic()
         if now - last_check > 2:  # did the sound output move (e.g. headphones plugged in)?
             last_check = now
@@ -316,6 +382,8 @@ def _show_recording_status(recorder: audio.Recorder, call: routing.CallAudio) ->
             if new_problem and new_problem != problem:
                 print(f"\n⚠️  {new_problem[0].upper() + new_problem[1:]}. Switch it back to keep recording the call.", flush=True)
             problem = new_problem
+            if keys and keys.fd is not None:
+                volume = call.volume()  # also picks up changes made elsewhere
         quiet_for = now - recorder.last_sound
         call_quiet_for = now - (recorder.last_call_sound or started)
         if problem:
@@ -326,9 +394,10 @@ def _show_recording_status(recorder: audio.Recorder, call: routing.CallAudio) ->
             warn = f"  ⚠️  no call audio for {fmt_time(call_quiet_for)}"
         else:
             warn = ""
-        line = f"● REC {fmt_time(recorder.seconds, long=True)}  {audio.level_bar(recorder.level_db)} {recorder.level_db:4.0f} dB{warn}"
+        speaker = f"  🔊 {round(volume * 100)}%" if volume is not None else ""
+        line = f"● REC {fmt_time(recorder.seconds, long=True)}  {audio.level_bar(recorder.level_db)} {recorder.level_db:4.0f} dB{speaker}{warn}"
         if tty:
-            print(f"\r{line:<72}", end="", flush=True)
+            print(f"\r{line:<80}", end="", flush=True)
         elif now - last_print > 300:
             print(line, flush=True)
             last_print = now
