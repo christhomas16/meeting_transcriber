@@ -101,6 +101,7 @@ dependencies automatically whenever `requirements.txt` changes.
 | Summarize a transcript you already have | `./run.sh --summarize transcriptions/2026-12-15_1430` |
 | Add titles to older meeting folders | `./run.sh --add-titles` |
 | Keep the date-only folder name | `./run.sh --no-title` |
+| Fix how names are spelled in transcripts you already have | `./run.sh --fix-spelling` |
 | Choose the input device | `./run.sh --list-devices`, then `./run.sh --device "BlackHole"` |
 | Download the models ahead of time | `./run.sh --download-models` |
 | All options | `./run.sh --help` |
@@ -177,6 +178,21 @@ sampled from start to end. If Ollama isn't running, the folder keeps its date-on
 name; run `./run.sh --add-titles` later to name every folder that is still missing a
 title. You can rename any folder by hand.
 
+### Fixing names the transcription gets wrong
+
+Company and people's names are sometimes misheard, for example "Akme" for "Acme".
+List the fixes in `words.txt` in the project folder, one per line:
+
+```
+Akme -> Acme
+Jon Smyth, John Smyth -> Jon Smith
+```
+
+Matching is by whole word and ignores capitalization. The fixes are applied to every
+new transcript, and the local model that writes folder titles and summaries is told the
+right spellings. Run `./run.sh --fix-spelling` to apply them to the transcripts, summaries
+and folder names you already have. Git ignores `words.txt`, so the names stay on your Mac.
+
 ## Privacy
 
 After the one-time model download, transcription makes no network requests.
@@ -226,6 +242,7 @@ transcriber/
   pipeline.py            audio file → transcript on disk
   export.py              Markdown / JSON output
   summarize.py           folder titles and optional summary (local Ollama)
+  spelling.py            your spelling fixes from words.txt
   models.py              model download and cache handling
 tests/                   unit tests
 ```

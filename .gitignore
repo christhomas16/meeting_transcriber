@@ -210,3 +210,6 @@ migrate_transcriptions.py
 .Trashes
 ehthumbs.db
 Thumbs.db 
+
+# Your private spelling fixes (names, company names)
+words.txt

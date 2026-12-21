@@ -166,18 +166,32 @@ def summarize(transcript_text: str, model: str | None = None, stream_to=None) ->
     """Return (summary_markdown, model_used). Very long transcripts are condensed in parts first."""
     model = pick_model(model)
     max_chars = int((MAX_CTX - 4096) * CHARS_PER_TOKEN)
-    text = transcript_text
+    text, names = _spelled(transcript_text)
     if len(text) > max_chars:
         chunks = _split(text, max_chars // 2)
-        text = "\n\n".join(_chat(model, CHUNK_PROMPT.format(transcript=c)) for c in chunks)
-    return _chat(model, SUMMARY_PROMPT.format(transcript=text), stream_to=stream_to), model
+        text = "\n\n".join(_chat(model, CHUNK_PROMPT.format(transcript=c) + names) for c in chunks)
+    return _chat(model, SUMMARY_PROMPT.format(transcript=text) + names, stream_to=stream_to), model
+
+
+def _spelled(transcript_text: str) -> tuple[str, str]:
+    """The transcript with your spelling fixes applied, and a note on how names are spelled."""
+    from .spelling import load
+
+    fixes = load()
+    if not fixes:
+        return transcript_text, ""
+    return fixes.text(transcript_text), f"\n\nThese names are spelled exactly like this: {', '.join(fixes.names)}."
 
 
 def title(transcript_text: str, model: str | None = None) -> tuple[str | None, str]:
     """Return (a short title for the meeting, or None if the answer was unusable; model_used)."""
+    from .spelling import load
+
     model = pick_model(model)
-    prompt = TITLE_PROMPT.format(transcript=excerpt(transcript_text, TITLE_MAX_CHARS))
-    return clean_title(_chat(model, prompt, max_tokens=20)), model
+    text, names = _spelled(transcript_text)
+    prompt = TITLE_PROMPT.format(transcript=excerpt(text, TITLE_MAX_CHARS)) + names
+    name = clean_title(_chat(model, prompt, max_tokens=20))
+    return (load().text(name) if name else None), model
 
 
 def clean_title(raw: str, max_words: int = 5, max_chars: int = 48) -> str | None:

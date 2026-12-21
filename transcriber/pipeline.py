@@ -15,6 +15,7 @@ from .align import align
 from .audio import SAMPLE_RATE, load_audio
 from .export import fmt_time, write_transcript
 from .models import Prefetch
+from .spelling import load as load_spelling_fixes
 from .transcript import Transcript
 
 
@@ -109,6 +110,8 @@ def transcribe_file(
         source_audio=str(audio_path),
         timings=timings,
     )
+    if fixed := load_spelling_fixes().apply(transcript):
+        print(f"   Spelling fixes from words.txt: {fixed}")
     write_transcript(transcript, out_dir)
     return transcript
 
