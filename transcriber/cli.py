@@ -155,6 +155,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  ./run.sh --file call.m4a                   transcribe an existing recording\n"
             "  ./run.sh --summarize transcriptions/2026-12-15_1430\n"
             "  ./run.sh --add-titles                      name older meeting folders after their topic\n"
+            "  ./run.sh --fix-spelling                    apply words.txt to the transcripts you have\n"
             "  ./run.sh --list-devices"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -163,6 +164,7 @@ def build_parser() -> argparse.ArgumentParser:
     src.add_argument("--file", "--from-audio", metavar="PATH", help="transcribe an audio/video file instead of recording")
     src.add_argument("--summarize", "--from-transcript", metavar="PATH", help="summarize an existing transcript (folder, .md, .json or old .txt) and exit")
     src.add_argument("--add-titles", action="store_true", help="name meeting folders that have no title yet after their topic, and exit")
+    src.add_argument("--fix-spelling", action="store_true", help="apply your spelling fixes (words.txt) to existing transcripts and folder names, and exit")
     src.add_argument("--list-devices", action="store_true", help="list audio inputs and exit")
     src.add_argument("--download-models", action="store_true", help="download the models now (about 4.5 GB) and exit")
 
@@ -200,6 +202,8 @@ def main(argv: list[str] | None = None) -> int:
             return summarize_existing(Path(args.summarize), args.ollama_model)
         if args.add_titles:
             return add_titles(args.output_dir, args.ollama_model)
+        if args.fix_spelling:
+            return fix_spelling(args.output_dir)
         opts = Options(
             asr_model=args.asr_model or (asr.FAST_MODEL if args.fast else asr.ACCURATE_MODEL),
             diarization_model=None if args.no_diarize else diarize.DIARIZATION_MODEL,
@@ -380,6 +384,27 @@ def summarize_existing(path: Path, model: str | None) -> int:
     else:  # old-style meeting-transcription-*.txt
         out = path.with_name(path.stem.replace("transcription", "summary") + "-new.md")
     return 0 if write_summary(path, out, model) else 1
+
+
+def fix_spelling(root: Path) -> int:
+    """Apply words.txt to every meeting folder: transcripts, summary and folder name."""
+    from . import spelling
+
+    fixes = spelling.load()
+    if not fixes:
+        if not spelling.WORDS_FILE.exists():
+            spelling.WORDS_FILE.write_text(spelling.TEMPLATE, encoding="utf-8")
+        print(f"No spelling fixes yet. Add lines like  Akme -> Acme  to {display(spelling.WORDS_FILE)}, then run this again.")
+        return 1
+    fixed = 0
+    for folder in sorted(f for f in root.iterdir() if f.is_dir()) if root.is_dir() else []:
+        new, files = spelling.fix_folder(folder, fixes)
+        if files or new != folder:
+            fixed += 1
+            print(f"✏️  {new.name}" + (f"   (was: {folder.name})" if new != folder else ""))
+    print(f"✅ Fixed {fixed} meeting folder{'' if fixed == 1 else 's'}." if fixed
+          else "Nothing to fix: your transcripts already use these spellings.")
+    return 0
 
 
 def add_titles(root: Path, model: str | None) -> int:
