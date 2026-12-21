@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 
 import requests
 
@@ -47,6 +48,18 @@ CHUNK_PROMPT = """Condense this part of a meeting transcript into tight bullet p
 ---
 {transcript}
 ---"""
+
+
+TITLE_PROMPT = """What is this meeting mainly about? Reply with a title of at most 3 words that would help someone recognize the meeting later, in Title Case. Reply with only the title: no quotes, no punctuation, no explanation.
+
+Transcript:
+---
+{transcript}
+---"""
+
+# How much of the transcript the title model reads: about an hour of meeting in full
+# (~17k tokens, ~40 s on an M1 Pro). Longer meetings are sampled from start to end.
+TITLE_MAX_CHARS = 60_000
 
 
 class OllamaError(RuntimeError):
@@ -116,13 +129,16 @@ def _num_ctx(prompt: str) -> int:
     return ctx
 
 
-def _chat(model: str, prompt: str, stream_to=None) -> str:
+def _chat(model: str, prompt: str, stream_to=None, max_tokens: int | None = None) -> str:
+    options = {"num_ctx": _num_ctx(prompt), "temperature": 0.2}
+    if max_tokens:
+        options["num_predict"] = max_tokens
     body = {
         "model": model,
         "messages": [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": prompt}],
         "stream": True,
         "think": False,  # "thinking" makes summaries several times slower for little gain
-        "options": {"num_ctx": _num_ctx(prompt), "temperature": 0.2},
+        "options": options,
     }
     try:
         r = requests.post(f"{OLLAMA_URL}/api/chat", json=body, stream=True, timeout=(10, 600))
@@ -155,6 +171,41 @@ def summarize(transcript_text: str, model: str | None = None, stream_to=None) ->
         chunks = _split(text, max_chars // 2)
         text = "\n\n".join(_chat(model, CHUNK_PROMPT.format(transcript=c)) for c in chunks)
     return _chat(model, SUMMARY_PROMPT.format(transcript=text), stream_to=stream_to), model
+
+
+def title(transcript_text: str, model: str | None = None) -> tuple[str | None, str]:
+    """Return (a short title for the meeting, or None if the answer was unusable; model_used)."""
+    model = pick_model(model)
+    prompt = TITLE_PROMPT.format(transcript=excerpt(transcript_text, TITLE_MAX_CHARS))
+    return clean_title(_chat(model, prompt, max_tokens=20)), model
+
+
+def clean_title(raw: str, max_words: int = 5, max_chars: int = 48) -> str | None:
+    """Make the model's answer safe and short enough for a folder name."""
+    line = next((ln.strip() for ln in raw.splitlines() if ln.strip()), "")
+    line = re.sub(r"^(meeting\s+)?title\s*:\s*", "", line, flags=re.IGNORECASE)
+    line = re.sub(r"[^\w\s&'+-]", " ", line)  # quotes, punctuation, markdown, / and :
+    words = [w.strip("'-_") for w in line.split()]
+    words = [w for w in words if w][:max_words]
+    name = " ".join(words)
+    if len(name) > max_chars:
+        name = name[:max_chars].rsplit(" ", 1)[0]
+    return name or None
+
+
+def excerpt(text: str, max_chars: int, parts: int = 6) -> str:
+    """The whole text if it fits; otherwise evenly spaced passages from start to end."""
+    if len(text) <= max_chars:
+        return text
+    gap = "\n…\n"
+    size = (max_chars - len(gap) * (parts - 1)) // parts
+    step = (len(text) - size) / (parts - 1)
+    pieces = []
+    for i in range(parts):
+        start = int(i * step)
+        start = text.rfind("\n", 0, start) + 1 if start else 0  # begin at a line
+        pieces.append(text[start : start + size])
+    return gap.join(pieces)
 
 
 def _split(text: str, size: int) -> list[str]:

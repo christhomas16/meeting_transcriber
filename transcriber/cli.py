@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import select
 import shutil
 import signal
@@ -26,6 +27,9 @@ DEFAULT_OUTPUT = PROJECT_DIR / "transcriptions"
 DEFAULT_DEVICE = os.environ.get("MEETING_DEVICE", "Aggregate")
 SILENCE_WARNING_AFTER = 60  # seconds
 CALL_SILENCE_WARNING_AFTER = 120  # seconds without call audio (others may just be quiet)
+# A meeting folder as first created ("2026-12-15_1430", or "-2" for a second one that
+# minute), before it's named after its topic ("2026-12-15_1430 Spring Launch Budget").
+UNTITLED_FOLDER = re.compile(r"\d{4}-\d{2}-\d{2}_\d{4}(-\d+)?")
 
 
 class _WindowClosed(Exception):
@@ -150,6 +154,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  ./run.sh --summary                         ...and write an AI summary with Ollama\n"
             "  ./run.sh --file call.m4a                   transcribe an existing recording\n"
             "  ./run.sh --summarize transcriptions/2026-12-15_1430\n"
+            "  ./run.sh --add-titles                      name older meeting folders after their topic\n"
             "  ./run.sh --list-devices"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -157,6 +162,7 @@ def build_parser() -> argparse.ArgumentParser:
     src = p.add_argument_group("what to do")
     src.add_argument("--file", "--from-audio", metavar="PATH", help="transcribe an audio/video file instead of recording")
     src.add_argument("--summarize", "--from-transcript", metavar="PATH", help="summarize an existing transcript (folder, .md, .json or old .txt) and exit")
+    src.add_argument("--add-titles", action="store_true", help="name meeting folders that have no title yet after their topic, and exit")
     src.add_argument("--list-devices", action="store_true", help="list audio inputs and exit")
     src.add_argument("--download-models", action="store_true", help="download the models now (about 4.5 GB) and exit")
 
@@ -173,8 +179,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     out = p.add_argument_group("output")
     out.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT, help="where meeting folders go (default: ./transcriptions)")
+    out.add_argument("--no-title", dest="title", action="store_false",
+                     help="don't add a short topic to the folder name (that uses a local Ollama model)")
     out.add_argument("--summary", action="store_true", help="also write summary.md with a local Ollama model")
-    out.add_argument("--ollama-model", metavar="NAME", help="Ollama model for --summary/--summarize (default: best installed)")
+    out.add_argument("--ollama-model", metavar="NAME", help="Ollama model for titles and summaries (default: best installed)")
     out.add_argument("--copy", action="store_true", help="copy the transcript to the clipboard when done")
     out.add_argument("--debug", action="store_true", help="show full error details")
 
@@ -190,6 +198,8 @@ def main(argv: list[str] | None = None) -> int:
             return list_devices()
         if args.summarize:
             return summarize_existing(Path(args.summarize), args.ollama_model)
+        if args.add_titles:
+            return add_titles(args.output_dir, args.ollama_model)
         opts = Options(
             asr_model=args.asr_model or (asr.FAST_MODEL if args.fast else asr.ACCURATE_MODEL),
             diarization_model=None if args.no_diarize else diarize.DIARIZATION_MODEL,
@@ -344,8 +354,10 @@ def _process(audio_path: Path, folder: Path, args, opts: Options, prefetch: Pref
         print(f"\n⚠️  Processing failed. The recording is safe; retry with:\n   ./run.sh --file {display(audio_path)}", file=sys.stderr)
         raise
 
-    md = folder / "transcript.md"
     took = time.monotonic() - started
+    if args.title:
+        folder = add_title(folder, args.ollama_model)
+    md = folder / "transcript.md"
     print(f"\n✅ Transcript: {display(md)}")
     n = len(transcript.speakers)
     print(f"   {n} speaker{'' if n == 1 else 's'} · {fmt_time(transcript.duration, long=True)} of audio · processed in {fmt_time(took)}")
@@ -368,6 +380,74 @@ def summarize_existing(path: Path, model: str | None) -> int:
     else:  # old-style meeting-transcription-*.txt
         out = path.with_name(path.stem.replace("transcription", "summary") + "-new.md")
     return 0 if write_summary(path, out, model) else 1
+
+
+def add_titles(root: Path, model: str | None) -> int:
+    """Title every finished meeting folder that doesn't have one yet."""
+    from .summarize import OllamaError, pick_model
+
+    folders = sorted(f for f in root.iterdir() if f.is_dir() and UNTITLED_FOLDER.fullmatch(f.name)
+                     and (f / "transcript.md").exists()) if root.is_dir() else []
+    if not folders:
+        print("Every finished meeting folder already has a title.")
+        return 0
+    try:
+        model = pick_model(model)
+    except OllamaError as e:
+        print(f"❌ {e}", file=sys.stderr)
+        return 1
+    print(f"Naming {len(folders)} meeting folder{'' if len(folders) == 1 else 's'} with {model} (local, via Ollama)…")
+    named = sum(add_title(f, model, label=f.name) != f for f in folders)
+    print(f"\n✅ Named {named} of {len(folders)}. They're in {display(root)}")
+    return 0 if named == len(folders) else 1
+
+
+def add_title(folder: Path, model: str | None = None, label: str = "the meeting") -> Path:
+    """Add the meeting's topic to its folder name and transcript heading, e.g.
+    '2026-12-15_1430' -> '2026-12-15_1430 Spring Launch Budget'.
+
+    Uses the local Ollama model. On any problem the folder keeps its date-only name;
+    returns the folder's path either way.
+    """
+    from .summarize import OllamaError, title
+
+    md = folder / "transcript.md"
+    if not UNTITLED_FOLDER.fullmatch(folder.name) or not md.exists():
+        return folder
+    print(f"\n🏷️  Naming {label}… ", end="", flush=True)
+    started = time.monotonic()
+    try:
+        name, _ = title(read_transcript_text(md), model)
+    except OllamaError as e:
+        print(f"skipped: {e}")
+        return folder
+    except Exception as e:  # a title is a nicety; never lose the transcript over it
+        print(f"skipped ({e.__class__.__name__}: {e})")
+        return folder
+    if not name:
+        print("skipped: the model's answer wasn't a usable title.")
+        return folder
+    new = folder_with_title(folder, name)
+    folder.rename(new)
+    set_heading(new / "transcript.md", name)
+    print(f"{name}  ({fmt_time(time.monotonic() - started)})")
+    return new
+
+
+def folder_with_title(folder: Path, name: str) -> Path:
+    target, n = folder.with_name(f"{folder.name} {name}"), 2
+    while target.exists():
+        target = folder.with_name(f"{folder.name} {name} {n}")
+        n += 1
+    return target
+
+
+def set_heading(md: Path, name: str) -> None:
+    """'# Meeting transcript — Wednesday, …' -> '# Spring Launch Budget — Wednesday, …'."""
+    prefix = "# Meeting transcript — "
+    text = md.read_text(encoding="utf-8")
+    if text.startswith(prefix):
+        md.write_text(f"# {name} — {text[len(prefix):]}", encoding="utf-8")
 
 
 def write_summary(transcript_path: Path, out: Path, model: str | None) -> bool:
