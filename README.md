@@ -9,10 +9,11 @@ the machine.
 ```
 
 You get a folder with the recording and a Markdown transcript you can read or paste
-into any AI assistant:
+into any AI assistant. The folder is named after when the meeting started and, if
+[Ollama](https://ollama.com) is running, a short title for what was discussed:
 
 ```
-transcriptions/2026-12-15_1430/
+transcriptions/2026-12-15_1430 Launch Checklist Review/
 ├── audio.flac        the recording, written to disk while you record
 ├── transcript.md     speaker-labeled transcript
 ├── transcript.json   every word with its timing and speaker, for other tools
@@ -34,7 +35,7 @@ Almost. Design signed off yesterday, and we're testing it on phones now.
 | Speech recognition | [Cohere Transcribe 2](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) (2B) | Most accurate open model on the [Open ASR Leaderboard](https://huggingface.co/spaces/hf-audio/open_asr_leaderboard). Word-level timestamps, rarely invents text during silence. Apache 2.0. |
 | Speaker detection | [NVIDIA Nemotron 3 Diarization](https://huggingface.co/nvidia/Nemotron-3-Diarization) | Up to 8 speakers. Runs at hundreds of times real time. |
 | Fast mode (`--fast`) | [Cohere Transcribe 2 Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) (0.45B) | Several times faster. Slightly less accurate than the full model, but still more accurate than Parakeet v3, which this app used before. |
-| Summary (optional) | Any model in your [Ollama](https://ollama.com) | Picks the best one you have installed. |
+| Folder titles and summary (optional) | Any model in your [Ollama](https://ollama.com) | Picks the best one you have installed. |
 
 All of them run through [mlx-audio](https://github.com/Blaizzy/mlx-audio) on Apple's
 MLX framework. No PyTorch and no Hugging Face account are needed. The models
@@ -79,7 +80,7 @@ apps are using most of the Mac's memory.
 - A Mac with Apple Silicon (M1 or newer) and 16 GB of memory
 - Python 3.12 or newer: `brew install python@3.13`
 - Optional: `ffmpeg` (`brew install ffmpeg`) to transcribe m4a/mp4/webm files
-- Optional: [Ollama](https://ollama.com) for `--summary`, for example
+- Optional: [Ollama](https://ollama.com) for folder titles and `--summary`, for example
   `ollama pull qwen3.5:4b-q4_K_M` (about 3 GB)
 
 `run.sh` creates the Python environment in `.venv` on first run. It reinstalls
@@ -98,6 +99,8 @@ dependencies automatically whenever `requirements.txt` changes.
 | Keep "uh", "um" and repeated words | `./run.sh --verbatim` |
 | Another language (or detect it) | `./run.sh --language de` / `--language auto` |
 | Summarize a transcript you already have | `./run.sh --summarize transcriptions/2026-12-15_1430` |
+| Add titles to older meeting folders | `./run.sh --add-titles` |
+| Keep the date-only folder name | `./run.sh --no-title` |
 | Choose the input device | `./run.sh --list-devices`, then `./run.sh --device "BlackHole"` |
 | Download the models ahead of time | `./run.sh --download-models` |
 | All options | `./run.sh --help` |
@@ -164,10 +167,21 @@ Double-clicking it opens Terminal and starts recording. Press Ctrl+C when the me
 ends, and the new transcript is shown in Finder. The first time, macOS asks whether
 Terminal may use the microphone. Allow it.
 
+### Folder titles
+
+When a transcript is done, a local model reads it and adds a title of about three
+words to the folder name and the transcript's heading: `2026-12-15_1430` becomes
+`2026-12-15_1430 Spring Launch Budget`. The date stays first, so folders still
+sort by date. This takes 15–40 seconds for an hour-long meeting. Longer meetings are
+sampled from start to end. If Ollama isn't running, the folder keeps its date-only
+name; run `./run.sh --add-titles` later to name every folder that is still missing a
+title. You can rename any folder by hand.
+
 ## Privacy
 
 After the one-time model download, transcription makes no network requests.
-Hugging Face telemetry is turned off, and summaries come from your local Ollama.
+Hugging Face telemetry is turned off, and folder titles and summaries come from your
+local Ollama.
 
 ## Limitations
 
@@ -211,7 +225,7 @@ transcriber/
   align.py               word-level speaker assignment and grouping
   pipeline.py            audio file → transcript on disk
   export.py              Markdown / JSON output
-  summarize.py           optional Ollama summary
+  summarize.py           folder titles and optional summary (local Ollama)
   models.py              model download and cache handling
 tests/                   unit tests
 ```
